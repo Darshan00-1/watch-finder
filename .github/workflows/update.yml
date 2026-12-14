@@ -1,0 +1,63 @@
+name: Update watch index
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"     # every 10 minutes
+  workflow_dispatch: {}         # "Run workflow" button for a manual update
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: watch-index
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - uses: actions/cache@v4
+        with:
+          path: model_quantized.onnx
+          key: dinov2-small-quantized-v1
+
+      - name: Read Telegram and update index
+        env:
+          CHANNEL: radhereminumwatchhub
+          SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+          BUDGET_MIN: "40"
+        run: |
+          python indexer.py
+          cp index.html public/index.html
+          touch public/.nojekyll
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+      - uses: actions/deploy-pages@v4
+
+      - name: Keep the schedule alive (GitHub pauses idle repos after 60 days)
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%d%H%M | cut -c1-4)" = "0100" ]; then
+            date -u > last_run.txt
+            git config user.name "watch-bot"; git config user.email "bot@users.noreply.github.com"
+            git add last_run.txt && git commit -m "monthly keep-alive" && git push || true
+          fi
