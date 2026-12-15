@@ -34,6 +34,10 @@
   .open{font-size:13px;font-weight:700;color:#0a66c2;text-decoration:none}
   .spin{display:inline-block;width:16px;height:16px;border:2px solid #cbd5e1;border-top-color:var(--brand);border-radius:50%;animation:r 1s linear infinite;vertical-align:-3px;margin-right:6px}
   @keyframes r{to{transform:rotate(360deg)}}
+  .paste{width:100%;padding:13px;border:1px solid #cbd5e1;border-radius:12px;background:#fff;color:var(--brand);font-size:15px;font-weight:700;margin-top:10px}
+  .tip{font-size:12px;color:var(--muted);text-align:center;margin-top:6px}
+  .drop.over{border-color:var(--gold);background:#fffaf0}
+  .noimg{width:112px;height:112px;border-radius:10px;background:#eef0f3;display:flex;align-items:center;justify-content:center;font-size:30px;flex:none}
   .again{display:none;width:100%;padding:14px;border:0;border-radius:12px;background:var(--brand);color:#fff;font-size:16px;font-weight:700;margin-top:6px}
 </style>
 </head>
@@ -49,6 +53,8 @@
       <div class="sub">Gallery, camera or screenshot</div></div>
     <input type="file" id="file" accept="image/*">
   </label>
+  <button class="paste" id="pasteBtn">📋 Paste copied photo</button>
+  <div class="tip">On computer you can also press <b>Ctrl + V</b> or drag a photo here</div>
   <button class="again" id="again">🔍 Search another watch</button>
   <div class="status" id="status"><span class="spin"></span>Loading watch list…</div>
   <div id="result"></div>
@@ -202,7 +208,7 @@ async function search(file) {
     const [pid, mid, img] = rows[i], p = DB.posts[mid] || ["", ""];
     const [when, ago] = fmtDate(p[0]), [text, near] = captionFor(mid);
     const link = `https://t.me/${CHANNEL}/${pid}`;
-    html += `<div class="card"><a href="${link}" target="_blank"><img src="${esc(img)}" loading="lazy" onerror="this.style.visibility='hidden'"></a>
+    html += `<div class="card"><a href="${link}" target="_blank"><img src="t/${Math.floor(pid / 1000)}/${pid}.jpg" data-tg="${esc(img)}" loading="lazy" referrerpolicy="no-referrer" onerror="if(this.dataset.tg&&this.src!==this.dataset.tg){this.src=this.dataset.tg;this.dataset.tg=''}else{this.outerHTML='<div class=noimg>⌚</div>'}"></a>
       <div class="info"><div class="date">📅 ${when} <span class="ago">${ago}</span></div>
       <div class="txt">${text ? esc(text).replace(/\n/g, "<br>") : "<i>No description in post</i>"}${near ? '<br><small style="color:#888">(details from the post next to it)</small>' : ""}</div>
       <div class="row"><span class="score">Match ${Math.round(sims[i] * 100)}%</span><a class="open" href="${link}" target="_blank">Open in Telegram ↗</a></div></div></div>`;
@@ -212,8 +218,31 @@ async function search(file) {
   $("status").textContent = `${DB.total.toLocaleString("en-IN")} photos checked · list updated ${DB.man.updated}`;
 }
 
-$("file").addEventListener("change", e => { const f = e.target.files[0]; if (f) search(f).catch(err => { $("status").textContent = "Error: " + err.message; }); e.target.value = ""; });
+$("file").addEventListener("change", e => { const f = e.target.files[0]; if (f) runSearch(f); e.target.value = ""; });
 $("again").onclick = () => $("file").click();
+
+function runSearch(f) { search(f).catch(err => { $("status").textContent = "Error: " + err.message; }); window.scrollTo({ top: 0, behavior: "smooth" }); }
+document.addEventListener("paste", e => {
+  for (const it of (e.clipboardData || {}).items || []) {
+    if (it.type.startsWith("image/")) { e.preventDefault(); runSearch(it.getAsFile()); return; }
+  }
+});
+$("pasteBtn").onclick = async () => {
+  try {
+    const items = await navigator.clipboard.read();
+    for (const it of items) {
+      const t = it.types.find(x => x.startsWith("image/"));
+      if (t) { const b = await it.getType(t); runSearch(new File([b], "pasted." + t.split("/")[1], { type: t })); return; }
+    }
+    $("status").textContent = "No photo found in clipboard — copy a watch photo first.";
+  } catch (err) {
+    $("status").textContent = "Paste not allowed here — press Ctrl + V, or use 'Tap to upload'.";
+  }
+};
+const drop = $("drop");
+["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, () => drop.classList.remove("over")));
+drop.addEventListener("drop", e => { e.preventDefault(); const f = [...e.dataTransfer.files].find(x => x.type.startsWith("image/")); if (f) runSearch(f); });
 
 READY = Promise.all([loadIndex(), loadModel()]).then(() => {
   const s = DB.man.state.backfill_done ? "" : " (old posts still being added)";
