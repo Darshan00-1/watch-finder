@@ -37,6 +37,13 @@ jobs:
           path: model_quantized.onnx
           key: dinov2-small-quantized-v1
 
+      - name: Restore saved photo copies
+        uses: actions/cache/restore@v4
+        with:
+          path: thumbs
+          key: thumbs-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: thumbs-
+
       - name: Read Telegram and update index
         env:
           CHANNEL: radhereminumwatchhub
@@ -45,7 +52,15 @@ jobs:
         run: |
           python indexer.py
           cp index.html public/index.html
+          mkdir -p thumbs && cp -r thumbs public/t
           touch public/.nojekyll
+
+      - name: Save photo copies
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: thumbs
+          key: thumbs-${{ github.run_id }}-${{ github.run_attempt }}
 
       - uses: actions/upload-pages-artifact@v3
         with:
