@@ -61,7 +61,7 @@
 </main>
 
 <script>
-const MATCH = 0.80, MAYBE = 0.65, WINDOW_MIN = 20;
+const MATCH = 0.90, SAME = 0.75, MAYBE_SAME = 0.65, WINDOW_MIN = 20;
 const MODEL_URL = "https://huggingface.co/Xenova/dinov2-small/resolve/main/onnx/model_quantized.onnx";
 const MEAN = [0.485, 0.456, 0.406], STD = [0.229, 0.224, 0.225];
 ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
@@ -168,6 +168,61 @@ function captionFor(mid) {
   return best ? [DB.posts[best[1]][1], true] : ["", false];
 }
 
+// ---- second check: is it really the SAME photo? (pixel comparison with the saved photo copy)
+const loadImg = src => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+function pix(img, box, w, h) {
+  const c = document.createElement("canvas"); c.width = w; c.height = h;
+  const g = c.getContext("2d"); g.imageSmoothingQuality = "high";
+  g.drawImage(img, box[0], box[1], box[2], box[3], 0, 0, w, h);
+  return g.getImageData(0, 0, w, h).data;
+}
+function slide(B, BW, BH, P, pw, ph) {
+  const n = pw * ph, pm = [0, 0, 0];
+  for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) pm[k] += P[i * 4 + k];
+  for (let k = 0; k < 3; k++) pm[k] /= n;
+  const pv = new Float32Array(n * 3); let pn = 0;
+  for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) { const v = P[i * 4 + k] - pm[k]; pv[i * 3 + k] = v; pn += v * v; }
+  pn = Math.sqrt(pn) || 1;
+  let best = -1;
+  for (let oy = 0; oy <= BH - ph; oy += 2) for (let ox = 0; ox <= BW - pw; ox += 2) {
+    const cm = [0, 0, 0];
+    for (let y = 0; y < ph; y++) { const r = ((oy + y) * BW + ox) * 4; for (let x = 0; x < pw; x++) for (let k = 0; k < 3; k++) cm[k] += B[r + x * 4 + k]; }
+    for (let k = 0; k < 3; k++) cm[k] /= n;
+    let d = 0, cn = 0;
+    for (let y = 0; y < ph; y++) { const r = ((oy + y) * BW + ox) * 4; for (let x = 0; x < pw; x++) for (let k = 0; k < 3; k++) { const v = B[r + x * 4 + k] - cm[k]; d += v * pv[(y * pw + x) * 3 + k]; cn += v * v; } }
+    const sc = d / (pn * (Math.sqrt(cn) || 1)); if (sc > best) best = sc;
+  }
+  return best;
+}
+function samePhoto(q, c) {          // 1.0 = identical picture (also works for crops and screenshots)
+  const S = [1.0, 0.9, 0.8, 0.7, 0.6, 0.5], BW = 64;
+  const qW = q.naturalWidth, qH = q.naturalHeight, cW = c.naturalWidth, cH = c.naturalHeight;
+  let best = -1;
+  const run = (base, bW, bH, patch, aW, aH) => {
+    const BH = Math.round(BW * bH / bW), B = pix(base, [0, 0, bW, bH], BW, BH);
+    for (const s of S) {
+      let pw = Math.round(BW * s), ph = Math.round(pw * aH / aW);
+      if (ph > BH) { ph = BH; pw = Math.round(ph * aW / aH); }
+      if (pw < 20 || ph < 20) continue;
+      best = Math.max(best, slide(B, BW, BH, pix(patch, [0, 0, aW, aH], pw, ph), pw, ph));
+    }
+  };
+  run(c, cW, cH, q, qW, qH);       // the photo is a crop of the channel photo
+  run(q, qW, qH, c, cW, cH);       // the channel photo sits inside a screenshot
+  return best;
+}
+const dateOf = i => (DB.posts[DB.rows[i][1]] || [""])[0] || "";
+
+function card(i, score, label) {
+  const { rows } = DB, [pid, mid, img] = rows[i], p = DB.posts[mid] || ["", ""];
+  const [when, ago] = fmtDate(p[0]), [text, near] = captionFor(mid);
+  const link = `https://t.me/${CHANNEL}/${pid}`;
+  return `<div class="card"><a href="${link}" target="_blank"><img src="t/${Math.floor(pid / 1000)}/${pid}.jpg" data-tg="${esc(img)}" referrerpolicy="no-referrer" onerror="if(this.dataset.tg&&this.src!==this.dataset.tg){this.src=this.dataset.tg;this.dataset.tg=''}else{this.outerHTML='<div class=noimg>⌚</div>'}"></a>
+      <div class="info"><div class="date">📅 ${when} <span class="ago">${ago}</span></div>
+      <div class="txt">${text ? esc(text).replace(/\n/g, "<br>") : "<i>No description in post</i>"}${near ? '<br><small style="color:#888">(details from the post next to it)</small>' : ""}</div>
+      <div class="row"><span class="score">${label} ${Math.round(score * 100)}%</span><a class="open" href="${link}" target="_blank">Open in Telegram ↗</a></div></div></div>`;
+}
+
 async function search(file) {
   const url = URL.createObjectURL(file);
   $("preview").src = url; $("preview").style.display = "block"; $("dropText").style.display = "none";
@@ -181,37 +236,47 @@ async function search(file) {
   const qs = [];
   for (const b of boxes) qs.push(await embed(img, b));
 
+  // step 1: AI look-alike search over all photos
   const { vec, norm, rows, total } = DB, sims = new Float32Array(total);
   for (let i = 0; i < total; i++) {
     const o = i * 384; let best = -1;
     for (const q of qs) { let s = 0; for (let d = 0; d < 384; d++) s += vec[o + d] * q[d]; if (s > best) best = s; }
     sims[i] = best / norm[i];
   }
-  const order = Array.from({ length: total }, (_, i) => i).sort((a, b) => sims[b] - sims[a]).slice(0, 30);
-  const top = sims[order[0]] || 0, sure = order.filter(i => sims[i] >= MATCH);
-  let html, show;
-  if (top >= MATCH) {
-    show = sure.slice(0, 10).sort((a, b) => ((DB.posts[rows[b][1]] || [""])[0]).localeCompare((DB.posts[rows[a][1]] || [""])[0]));
-    html = `<div class="v ok">✅ Watch is in the channel</div>`;
-    if (show.length > 1) {
-      const d = show.map(i => (DB.posts[rows[i][1]] || [""])[0]).filter(Boolean).sort();
-      html += `<div class="small">Posted ${show.length} times · latest <b>${fmtDate(d[d.length - 1])[0]}</b> (${fmtDate(d[d.length - 1])[1]}) · first ${fmtDate(d[0])[0]}</div>`;
-    }
-  } else if (top >= MAYBE) {
-    show = order.slice(0, 4);
-    html = `<div class="v maybe">🟡 Not 100% sure — check the closest watches below</div>`;
-  } else {
-    show = order.slice(0, 3);
-    html = `<div class="v no">❌ This watch is NOT in the channel</div><div class="small">Closest watches in the channel (only for reference):</div>`;
+  const order = Array.from({ length: total }, (_, i) => i).sort((a, b) => sims[b] - sims[a]).slice(0, 40);
+
+  // step 2: check the closest ones pixel by pixel (same photo or only similar?)
+  $("status").innerHTML = '<span class="spin"></span>Checking closest photos…';
+  const checked = [];
+  for (const i of order.slice(0, 14)) {
+    const pid = rows[i][0];
+    let same = null;
+    try { same = samePhoto(img, await loadImg(`t/${Math.floor(pid / 1000)}/${pid}.jpg`)); } catch (e) {}
+    checked.push({ i, ai: sims[i], same });
   }
-  for (const i of show) {
-    const [pid, mid, img] = rows[i], p = DB.posts[mid] || ["", ""];
-    const [when, ago] = fmtDate(p[0]), [text, near] = captionFor(mid);
-    const link = `https://t.me/${CHANNEL}/${pid}`;
-    html += `<div class="card"><a href="${link}" target="_blank"><img src="t/${Math.floor(pid / 1000)}/${pid}.jpg" data-tg="${esc(img)}" loading="lazy" referrerpolicy="no-referrer" onerror="if(this.dataset.tg&&this.src!==this.dataset.tg){this.src=this.dataset.tg;this.dataset.tg=''}else{this.outerHTML='<div class=noimg>⌚</div>'}"></a>
-      <div class="info"><div class="date">📅 ${when} <span class="ago">${ago}</span></div>
-      <div class="txt">${text ? esc(text).replace(/\n/g, "<br>") : "<i>No description in post</i>"}${near ? '<br><small style="color:#888">(details from the post next to it)</small>' : ""}</div>
-      <div class="row"><span class="score">Match ${Math.round(sims[i] * 100)}%</span><a class="open" href="${link}" target="_blank">Open in Telegram ↗</a></div></div></div>`;
+  const withPix = checked.filter(c => c.same !== null).sort((a, b) => b.same - a.same);
+  const bestSame = withPix.length ? withPix[0].same : -1;
+  const topAI = sims[order[0]] || 0;
+
+  let html = "";
+  if (bestSame >= SAME) {
+    const found = withPix.filter(c => c.same >= Math.max(SAME, bestSame - 0.06));
+    found.sort((a, b) => dateOf(b.i).localeCompare(dateOf(a.i)));
+    html += `<div class="v ok">✅ Watch is in the channel</div>`;
+    if (found.length > 1) {
+      const d = found.map(c => dateOf(c.i)).filter(Boolean).sort();
+      html += `<div class="small">Posted ${found.length} times · latest <b>${fmtDate(d[d.length - 1])[0]}</b> (${fmtDate(d[d.length - 1])[1]}) · first ${fmtDate(d[0])[0]}</div>`;
+    }
+    html += found.map(c => card(c.i, c.same, "Same photo")).join("");
+    const others = withPix.filter(c => !found.includes(c)).slice(0, 3);
+    if (others.length) html += `<div class="small" style="margin-top:16px">Similar watches (different photo):</div>` + others.map(c => card(c.i, c.same, "Similar")).join("");
+  } else if (bestSame >= MAYBE_SAME || (withPix.length < 3 && topAI >= MATCH)) {
+    html += `<div class="v maybe">🟡 Not sure — please check these photos</div>`;
+    const list = withPix.length >= 3 ? withPix.slice(0, 4) : checked.slice(0, 4);
+    html += list.map(c => card(c.i, c.same ?? c.ai, "Match")).join("");
+  } else {
+    html += `<div class="v no">❌ This watch is NOT in the channel</div><div class="small">Closest watches in the channel (only for reference):</div>`;
+    html += (withPix.length ? withPix : checked).slice(0, 3).map(c => card(c.i, c.same ?? c.ai, "Similar")).join("");
   }
   $("result").innerHTML = html;
   $("again").style.display = "block";
