@@ -27,6 +27,7 @@ from PIL import Image
 CHANNEL = os.environ.get("CHANNEL", "radhereminumwatchhub")
 SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")       # live site, to load current index
 OUT = os.environ.get("OUT_DIR", "public")
+THUMBS = os.environ.get("THUMBS_DIR", "thumbs")              # small photo copies (kept in cache)
 BUDGET_MIN = float(os.environ.get("BUDGET_MIN", "40"))       # stop & publish after N minutes
 MODEL_URL = "https://huggingface.co/Xenova/dinov2-small/resolve/main/onnx/model_quantized.onnx"
 SHARD = 1000            # post ids per shard file
@@ -137,6 +138,26 @@ class Model:
         return v
 
 
+def save_thumb(pid, im):
+    d = f"{THUMBS}/{pid // SHARD}"
+    os.makedirs(d, exist_ok=True)
+    t = im.copy()
+    t.thumbnail((220, 220))
+    t.save(f"{d}/{pid}.jpg", "JPEG", quality=72)
+
+
+def list_thumbs():
+    have = set()
+    for root, _, files in os.walk(THUMBS):
+        for f in files:
+            if f.endswith(".jpg"):
+                try:
+                    have.add(int(f[:-4]))
+                except ValueError:
+                    pass
+    return have
+
+
 def to_int8(v):
     m = np.abs(v).max(axis=1, keepdims=True) + 1e-8
     return np.round(v / m * 127).astype(np.int8)
@@ -151,6 +172,7 @@ class Store:
         self.fail = {}      # shard -> set(pid)
         self.changed = set()
         self.seen = set()
+        self.thumbs = list_thumbs()
         self.state = {"newest": 0, "oldest": None, "backfill_done": False}
 
     def load_remote(self):
@@ -185,17 +207,26 @@ class Store:
             self.posts.setdefault(k, {})[m["id"]] = [m["date"], m["text"]]
             self.changed.add(k)
             for p in m["photos"]:
-                if p["pid"] not in self.seen:
-                    todo.append((p["pid"], m["id"], p["url"]))
+                new = p["pid"] not in self.seen
+                need_thumb = p["pid"] not in self.thumbs
+                if new or need_thumb:
+                    todo.append((p["pid"], m["id"], p["url"], new))
                     self.seen.add(p["pid"])
         if not todo:
             return 0
         with ThreadPoolExecutor(12) as ex:
             imgs = list(ex.map(lambda t: download(t[2]), todo))
-        good = [(t, im) for t, im in zip(todo, imgs) if im is not None]
+        good = []
         for t, im in zip(todo, imgs):
             if im is None:
-                self.fail.setdefault(t[0] // SHARD, set()).add(t[0])
+                if t[3]:
+                    self.fail.setdefault(t[0] // SHARD, set()).add(t[0])
+                continue
+            if t[0] not in self.thumbs:
+                save_thumb(t[0], im)
+                self.thumbs.add(t[0])
+            if t[3]:
+                good.append((t, im))
         for i in range(0, len(good), 16):
             chunk = good[i:i + 16]
             v = to_int8(model.embed([im for _, im in chunk]))
@@ -205,6 +236,9 @@ class Store:
                 self.rows.setdefault(k, []).append([t[0], t[1], t[2]])
                 self.changed.add(k)
         return len(good)
+
+    def missing_thumbs(self):
+        return sum(1 for rows in self.rows.values() for r in rows if r[0] not in self.thumbs)
 
     def count(self):
         return sum(len(r) for r in self.rows.values())
@@ -256,7 +290,31 @@ def main():
         time.sleep(PAGE_DELAY)
     st.state["newest"] = max(st.state["newest"], top)
 
-    # 2) older posts, until the first post of the channel
+    # 2) photo copies for already indexed posts (Telegram photo links expire)
+    miss = st.missing_thumbs()
+    log(f"{len(st.thumbs)} photo copies, {miss} missing")
+    if miss > st.state.get("thumb_missing_after", 0) + 50:
+        st.state["thumb_done"] = False
+    while not st.state.get("thumb_done") and time_left() > 180:
+        cur = st.state.get("thumb_cursor")
+        msgs = fetch_page(cur)
+        if msgs is None:
+            break
+        if cur:
+            msgs = [m for m in msgs if m["id"] < cur]
+        low = st.state["oldest"] or 0
+        if not msgs or min(m["id"] for m in msgs) < low:
+            msgs = [m for m in (msgs or []) if m["id"] >= low]
+            st.add(msgs, model)
+            st.state.update(thumb_done=True, thumb_cursor=None, thumb_missing_after=st.missing_thumbs())
+            log("photo copies pass finished")
+            break
+        st.add(msgs, model)
+        st.state["thumb_cursor"] = min(m["id"] for m in msgs)
+        log(f"photo copies down to #{st.state['thumb_cursor']} ({len(st.thumbs)} copies)")
+        time.sleep(PAGE_DELAY)
+
+    # 3) older posts, until the first post of the channel
     while not st.state["backfill_done"] and time_left() > 180:
         before = st.state["oldest"]
         if not before or before <= 1:
